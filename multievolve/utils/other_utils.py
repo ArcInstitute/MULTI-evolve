@@ -74,6 +74,13 @@ def performance_report(y_true, y_pred):
 
     y_true, y_pred = y_true.reshape(-1,), y_pred.reshape(-1,)
 
+    # sklearn's ndcg_score requires nonnegative relevance values.
+    # Shift the ground-truth scores when needed while preserving their ranking.
+    y_true_for_ndcg = y_true.copy()
+    min_y_true = np.min(y_true_for_ndcg)
+    if min_y_true < 0:
+        y_true_for_ndcg = y_true_for_ndcg - min_y_true
+
     top_10_min = y_true[np.argsort(-y_pred)[:10]].min()
     top_10_mean = y_true[np.argsort(-y_pred)[:10]].mean()
     top_10_max = y_true[np.argsort(-y_pred)[:10]].max()
@@ -90,7 +97,7 @@ def performance_report(y_true, y_pred):
         'Spearman p': ss.spearmanr(y_true, y_pred).pvalue,
         'Pearson r': ss.pearsonr(y_true, y_pred).correlation,
         'Pearson p': ss.pearsonr(y_true, y_pred).pvalue,
-        'NDCG': ndcg_score([y_true], [y_pred]),
+        'NDCG': ndcg_score([y_true_for_ndcg], [y_pred]),
         'Top 10 Min': top_10_min,
         'Top 10 Mean': top_10_mean,
         'Top 10 Max': top_10_max,

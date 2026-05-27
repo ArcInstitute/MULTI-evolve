@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+import hashlib
+from itertools import combinations
 import numpy as np
 import torch
 
@@ -8,6 +10,7 @@ import torch
 from multievolve.utils.other_utils import AAs
 from multievolve.utils.featurizer_utils import seqs_to_georgiev, featurize_aa_idx
 from multievolve.utils.cache_utils import load_cache, update_cache
+from multievolve.utils.data_utils import MutationFormat
 
 
 class BaseFeaturizer(ABC):
@@ -262,5 +265,101 @@ class AAIdxFeaturizer(BaseFeaturizer):
             np.ndarray: Amino acid index encoded sequences.
         """
         X = featurize_aa_idx(seqs)
+
+        return X
+
+
+class IndicatorFeaturizer(BaseFeaturizer):
+    """Binary indicator featurizer over dataset-derived single and pair mutations."""
+
+    def __init__(self, splitter, **kwargs) -> None:
+        self.splitter = splitter
+        self.wt_seq = splitter.wt_seq
+        (
+            self.single_features,
+            self.pair_features,
+            self.single_feature_index,
+            self.pair_feature_index,
+        ) = self._build_feature_basis(splitter.data)
+
+        basis_signature = self._build_basis_signature(
+            self.single_features,
+            self.pair_features,
+        )
+        super().__init__(model_type=f"indicator_{basis_signature}", **kwargs)
+        self.name = "indicator"
+        self.feature_names = self.single_features + self.pair_features
+
+    def _build_feature_basis(self, data):
+        low_order_data = data[data["mut_load"] <= 2]
+
+        single_features = sorted(
+            {
+                mutation
+                for muts in low_order_data["muts"]
+                for mutation in self._mutation_string_to_list(muts)
+                if mutation != "WT"
+            }
+        )
+
+        pair_features = sorted(
+            {
+                self._pair_to_key(mutation_list)
+                for muts in data[data["mut_load"] == 2]["muts"]
+                for mutation_list in [self._mutation_string_to_list(muts)]
+                if len(mutation_list) == 2 and "WT" not in mutation_list
+            }
+        )
+
+        single_feature_index = {
+            mutation: idx for idx, mutation in enumerate(single_features)
+        }
+        pair_feature_index = {
+            pair: idx for idx, pair in enumerate(pair_features)
+        }
+
+        return (
+            single_features,
+            pair_features,
+            single_feature_index,
+            pair_feature_index,
+        )
+
+    def _build_basis_signature(self, single_features, pair_features):
+        signature_payload = "||".join(
+            ["|".join(single_features), "|".join(pair_features)]
+        )
+        return hashlib.md5(signature_payload.encode("utf-8")).hexdigest()[:12]
+
+    def _mutation_string_to_list(self, mutation_string):
+        mutations = MutationFormat(mutation_string, self.wt_seq).to_mutation_list()
+        return [mutation for mutation in mutations if mutation != "WT"]
+
+    def _seq_to_mutation_list(self, seq):
+        return self._mutation_string_to_list(
+            MutationFormat(seq, self.wt_seq).to_mutation_string()
+        )
+
+    def _pair_to_key(self, mutation_pair):
+        return "|".join(sorted(mutation_pair))
+
+    def custom_featurizer(self, seqs, **kwargs):
+        n_single = len(self.single_features)
+        n_pair = len(self.pair_features)
+        X = np.zeros((len(seqs), n_single + n_pair), dtype=np.float32)
+
+        for row_idx, seq in enumerate(seqs):
+            mutation_list = self._seq_to_mutation_list(seq)
+
+            for mutation in mutation_list:
+                feature_idx = self.single_feature_index.get(mutation)
+                if feature_idx is not None:
+                    X[row_idx, feature_idx] = 1.0
+
+            for mutation_pair in combinations(sorted(set(mutation_list)), 2):
+                pair_key = self._pair_to_key(mutation_pair)
+                pair_idx = self.pair_feature_index.get(pair_key)
+                if pair_idx is not None:
+                    X[row_idx, n_single + pair_idx] = 1.0
 
         return X
