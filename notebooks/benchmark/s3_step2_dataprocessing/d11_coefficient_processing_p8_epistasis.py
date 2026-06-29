@@ -13,6 +13,18 @@
 # report mean +/- std of the summary metrics over those pairings, plus the full
 # per-pairing detail.
 #
+# Multimutant shift-vs-additive-error metric (added):
+# Spearman correlation across held-out multimutants (num_mutations >= 3) of
+#   shift_v = y_hat_epi(v) - y_hat_add(v)
+# against
+#   err_v   = y_true(v)    - y_hat_add(v).
+# A positive rho means the epistatic-trained model moves multimutant predictions
+# in the direction of truth relative to the additive baseline. Multimutant
+# predictions are pulled from the step5 test cache (`p8_hyperparameter_tuning`),
+# which contains DMS_score alongside `activity`. Null versions: shift between
+# two additive (resp. epistatic) replicates against err using the source
+# replicate as baseline.
+#
 # Outputs (written alongside the step6 prediction caches):
 #   data/benchmark/training_cache/multievolve/p8_hyperparameter_tuning_for_epistatic_residuals/per_protein.csv
 #   data/benchmark/training_cache/multievolve/p8_hyperparameter_tuning_for_epistatic_residuals/per_pairing.csv
@@ -51,6 +63,11 @@ from multievolve.utils.epistasis_workflow_utils import (  # noqa: E402
 
 STEP1_NOTEBOOK_STEM = "step1_generate_epistatic_filtered_subsets"
 RESIDUALS_CACHE_DIR_NAME = "p8_hyperparameter_tuning_for_epistatic_residuals"
+# step5 cache root: same key structure as the residuals cache, but contains
+# held-out test predictions (with DMS_score) instead of train+val. Used for
+# the multimutant shift-vs-additive-error correlation metric.
+TEST_CACHE_DIR_NAME = "p8_hyperparameter_tuning"
+MIN_MUT_LOAD_FOR_MULTI = 3
 
 # Datasets whose step1 epistatic residual is computed with WT normalization
 # (mirrors step1_generate_epistatic_filtered_subsets.ipynb).
@@ -220,6 +237,80 @@ def ensemble_single_predictions(cache_dir, dataset_name, cache_model, encoding,
     return merged.mean(axis=1).to_dict()
 
 
+def ensemble_multi_predictions(cache_dir, dataset_name, cache_model, encoding,
+                               control_type, percentile_bin, bin_idx,
+                               subset_replicate, min_mut_load=MIN_MUT_LOAD_FOR_MULTI):
+    """Average the 5 fold-prediction caches for held-out multimutants.
+
+    Returns a DataFrame indexed by mutant with columns ['pred', 'DMS_score'],
+    or None if any fold cache is missing. Reads from the step5 (test) cache.
+    """
+    per_fold_preds = []
+    dms_series = None
+    for fold_idx in range(P8_FOLDS_PER_SUBSET):
+        keys = build_p8_cache_keys(
+            dataset_name=dataset_name,
+            model=cache_model,
+            control_type=control_type,
+            percentile_bin=percentile_bin,
+            bin_idx=int(bin_idx),
+            control_replicate=subset_replicate,
+            replicate=fold_idx + 1,
+            encoding=encoding,
+            train_max_mut_load=2,
+        )
+        df = read_cache_pkl(cache_dir, keys)
+        if df is None:
+            return None
+        df = df.copy()
+        df["mutant"] = df["mutant"].astype(str).str.replace(":", "/", regex=False)
+        n_muts = df["mutant"].apply(lambda m: len(m.split("/")))
+        df = df[n_muts >= min_mut_load][["mutant", "DMS_score", "activity"]]
+        if dms_series is None:
+            dms_series = (
+                df[["mutant", "DMS_score"]].drop_duplicates(subset="mutant").set_index("mutant")["DMS_score"]
+            )
+        preds = df[["mutant", "activity"]].rename(columns={"activity": f"fold_{fold_idx}"}).set_index("mutant")
+        per_fold_preds.append(preds)
+    if not per_fold_preds or dms_series is None or dms_series.empty:
+        return None
+    merged = pd.concat(per_fold_preds, axis=1, join="outer")
+    out = pd.DataFrame({"pred": merged.mean(axis=1), "DMS_score": dms_series})
+    out = out.dropna(subset=["pred", "DMS_score"])
+    return out
+
+
+def shift_err_corr(pred_source, pred_target, dms_score):
+    """Spearman correlation of shift (target - source) vs additive-style error
+    (y_true - source) across aligned multimutants."""
+    shift = (pred_target - pred_source).to_numpy(dtype=float)
+    err = (dms_score - pred_source).to_numpy(dtype=float)
+    n = len(shift)
+    if n < 3:
+        return {"n_multimutants": n, "spearman_rho": np.nan, "spearman_pvalue": np.nan}
+    rho, p = stats.spearmanr(shift, err)
+    return {
+        "n_multimutants": int(n),
+        "spearman_rho": float(rho) if rho is not None and not np.isnan(rho) else np.nan,
+        "spearman_pvalue": float(p) if p is not None and not np.isnan(p) else np.nan,
+    }
+
+
+def align_multi_frames(source_df, target_df):
+    """Return (pred_source, pred_target, dms_score) Series aligned on mutant.
+    Uses DMS_score from source_df (target_df's DMS_score is identical)."""
+    if source_df is None or target_df is None or source_df.empty or target_df.empty:
+        return None
+    shared = source_df.index.intersection(target_df.index)
+    if len(shared) == 0:
+        return None
+    return (
+        source_df.loc[shared, "pred"],
+        target_df.loc[shared, "pred"],
+        source_df.loc[shared, "DMS_score"],
+    )
+
+
 def decompose_doubles(mutant_series):
     pairs = []
     for m in mutant_series.astype(str):
@@ -299,7 +390,7 @@ def find_summary_row(dataset_subset_df, control_type, percentile_bin, bin_idx, r
 
 
 def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
-                cache_root_by_encoding, model_specs):
+                cache_root_by_encoding, test_cache_root_by_encoding, model_specs):
     dataset_name, _, _ = receive_dataset_vars(target_row)
     wt_activity = target_row.get("WT_activity", np.nan)
     scale = target_row.get("scale_of_activity_values", "")
@@ -322,9 +413,12 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
         encoding = spec["encoding"]
         cache_model = spec["cache_model"]
         cache_dir = cache_root_by_encoding[encoding]
+        test_cache_dir = test_cache_root_by_encoding[encoding]
 
-        # Preload additive (0-20) per-replicate single-prediction tables.
+        # Preload additive (0-20) per-replicate single-prediction tables and
+        # held-out multimutant prediction tables (for the shift-vs-err metric).
         additive_preds = {}
+        additive_multi_preds = {}
         for r_add in range(1, N_REPLICATES + 1):
             row = find_summary_row(
                 dataset_subset_df, "epistasis_bin", ADDITIVE_PERCENTILE_BIN,
@@ -347,6 +441,18 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
             )
             if preds is not None:
                 additive_preds[r_add] = preds
+            multi = ensemble_multi_predictions(
+                cache_dir=test_cache_dir,
+                dataset_name=dataset_name,
+                cache_model=cache_model,
+                encoding=encoding,
+                control_type="epistasis_bin",
+                percentile_bin=ADDITIVE_PERCENTILE_BIN,
+                bin_idx=ADDITIVE_BIN_IDX,
+                subset_replicate=subset_rep,
+            )
+            if multi is not None and not multi.empty:
+                additive_multi_preds[r_add] = multi
 
         if not additive_preds:
             print(f"  [{prefix}] no additive (0-20) predictions cached; skipping model")
@@ -358,6 +464,7 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
             # so we can compute both the test pairings and the null within-condition
             # pairings without re-fetching caches.
             epi_preds_by_rep = {}
+            epi_multi_preds_by_rep = {}
             mean_epi_by_rep = {}
             for r_epi in range(1, N_REPLICATES + 1):
                 bin_idx = bin_idx_fn(r_epi)
@@ -404,12 +511,28 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
                 epi_preds_by_rep[r_epi] = epi_preds
                 mean_epi_by_rep[r_epi] = mean_epi_series
 
+                epi_multi = ensemble_multi_predictions(
+                    cache_dir=test_cache_dir,
+                    dataset_name=dataset_name,
+                    cache_model=cache_model,
+                    encoding=encoding,
+                    control_type=control_type,
+                    percentile_bin=percentile_bin,
+                    bin_idx=bin_idx,
+                    subset_replicate=subset_rep,
+                )
+                if epi_multi is not None and not epi_multi.empty:
+                    epi_multi_preds_by_rep[r_epi] = epi_multi
+
             if not epi_preds_by_rep:
                 continue
 
             test_rows = []
             null_additive_rows = []
             null_epistatic_rows = []
+            multi_test_rows = []
+            multi_null_additive_rows = []
+            multi_null_epistatic_rows = []
 
             # Test pairings: 0-20 additive vs epistatic condition.
             for r_epi, epi_preds in epi_preds_by_rep.items():
@@ -439,6 +562,15 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
                         "n_singles_dropped_from_additive": int(n_dropped),
                         **stats_row,
                     }
+                    # Cleaner multimutant metric: corr(shift, additive-side err)
+                    # where shift = ŷ_epi - ŷ_add and err = y - ŷ_add.
+                    add_multi = additive_multi_preds.get(r_add)
+                    epi_multi = epi_multi_preds_by_rep.get(r_epi)
+                    aligned = align_multi_frames(add_multi, epi_multi)
+                    if aligned is not None:
+                        multi_stats = shift_err_corr(*aligned)
+                        pairing_row.update({f"multi_shift_err_{k}": v for k, v in multi_stats.items()})
+                        multi_test_rows.append(multi_stats)
                     per_pairing_rows.append(pairing_row)
                     test_rows.append(stats_row)
 
@@ -472,6 +604,14 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
                         "r_add_other": int(r_a2),
                         **stats_row,
                     }
+                    # Null shift: between two additive replicates; err axis uses r_a1 as baseline.
+                    add1_multi = additive_multi_preds.get(r_a1)
+                    add2_multi = additive_multi_preds.get(r_a2)
+                    aligned = align_multi_frames(add1_multi, add2_multi)
+                    if aligned is not None:
+                        multi_stats = shift_err_corr(*aligned)
+                        pairing_row.update({f"multi_shift_err_{k}": v for k, v in multi_stats.items()})
+                        multi_null_additive_rows.append(multi_stats)
                     per_pairing_rows.append(pairing_row)
                     null_additive_rows.append(stats_row)
 
@@ -504,6 +644,15 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
                     "r_epi_other": int(r_e1),
                     **stats_row,
                 }
+                # Null shift: between two epistatic replicates of the same condition;
+                # err axis uses r_e1 as baseline (symmetric with null_additive).
+                epi1_multi = epi_multi_preds_by_rep.get(r_e1)
+                epi2_multi = epi_multi_preds_by_rep.get(r_e2)
+                aligned = align_multi_frames(epi1_multi, epi2_multi)
+                if aligned is not None:
+                    multi_stats = shift_err_corr(*aligned)
+                    pairing_row.update({f"multi_shift_err_{k}": v for k, v in multi_stats.items()})
+                    multi_null_epistatic_rows.append(multi_stats)
                 per_pairing_rows.append(pairing_row)
                 null_epistatic_rows.append(stats_row)
 
@@ -550,6 +699,28 @@ def run_dataset(dataset_index, target_row, dataset_subset_df, dataset_csv_path,
                 ]:
                     summary[f"{null_label}_{metric}_mean"] = float(null_df[metric].mean(skipna=True))
                     summary[f"{null_label}_{metric}_std"] = float(null_df[metric].std(skipna=True))
+
+            # Multimutant shift-vs-additive-error correlation (test + nulls).
+            multi_agg = pd.DataFrame(multi_test_rows) if multi_test_rows else None
+            multi_null_add_agg = pd.DataFrame(multi_null_additive_rows) if multi_null_additive_rows else None
+            multi_null_epi_agg = pd.DataFrame(multi_null_epistatic_rows) if multi_null_epistatic_rows else None
+            summary["n_pairings_multi_shift_err"] = int(len(multi_test_rows))
+            summary["n_pairings_multi_shift_err_null_additive"] = int(len(multi_null_additive_rows))
+            summary["n_pairings_multi_shift_err_null_epistatic"] = int(len(multi_null_epistatic_rows))
+            multi_metrics = ["spearman_rho", "spearman_pvalue", "n_multimutants"]
+            for label, df_ in (
+                ("multi_shift_err", multi_agg),
+                ("multi_shift_err_null_additive", multi_null_add_agg),
+                ("multi_shift_err_null_epistatic", multi_null_epi_agg),
+            ):
+                for metric in multi_metrics:
+                    if df_ is None or df_.empty:
+                        summary[f"{label}_{metric}_mean"] = np.nan
+                        summary[f"{label}_{metric}_std"] = np.nan
+                    else:
+                        summary[f"{label}_{metric}_mean"] = float(df_[metric].mean(skipna=True))
+                        summary[f"{label}_{metric}_std"] = float(df_[metric].std(skipna=True))
+
             per_protein_rows.append(summary)
 
     return per_protein_rows, per_pairing_rows
@@ -566,11 +737,13 @@ def main():
     subset_summary_df = pd.read_csv(step1_output_dir / "all_datasets_dataset_summary.csv")
 
     residuals_cache_root = main_dir / "training_cache" / "multievolve" / RESIDUALS_CACHE_DIR_NAME
+    test_cache_root = main_dir / "training_cache" / "multievolve" / TEST_CACHE_DIR_NAME
     output_dir = residuals_cache_root
     output_dir.mkdir(parents=True, exist_ok=True)
     model_specs = build_model_specs()
     encodings_in_use = sorted({spec["encoding"] for spec in model_specs})
     cache_root_by_encoding = {enc: residuals_cache_root / enc for enc in encodings_in_use}
+    test_cache_root_by_encoding = {enc: test_cache_root / enc for enc in encodings_in_use}
 
     dataset_indices_available = sorted(
         subset_summary_df["dataset_index"].dropna().astype(int).unique().tolist()
@@ -601,6 +774,7 @@ def main():
                 dataset_subset_df=dataset_subset_df,
                 dataset_csv_path=dataset_csv_path,
                 cache_root_by_encoding=cache_root_by_encoding,
+                test_cache_root_by_encoding=test_cache_root_by_encoding,
                 model_specs=model_specs,
             )
             all_per_protein.extend(per_protein_rows)
