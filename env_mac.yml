@@ -25,3 +25,4 @@ dependencies:
       - biotite==0.41.2
       - ankh
       - protobuf
+      - openpyxl

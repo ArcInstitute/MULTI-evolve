@@ -11,6 +11,7 @@ FEATURIZE_CLASSES = {
     "onehot": OneHotFeaturizer,
     "georgiev": GeorgievFeaturizer,
     "aa_idx": AAIdxFeaturizer,
+    "indicator": IndicatorFeaturizer,
     # MSA Featurizers
     "msa_embed": MSAEmbedFeaturizer,
     "msa_sequence_embed": MSASequenceEmbedFeaturizer,

@@ -4,6 +4,8 @@ import numpy as np
 from pathlib import Path
 import json, hashlib
 import re
+import fcntl
+from contextlib import contextmanager
 
 from multievolve.splitters import *
 from multievolve.featurizers import *
@@ -30,13 +32,35 @@ class TrainingCache:
         self.dir = Path(cache_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.dir / "index.csv"
+        self.lock_path = self.dir / "index.csv.lock"
 
-        if self.index_path.exists():
-            # Just load it back; columns will include whatever keys you added
-            self.index = pd.read_csv(self.index_path)
-        else:
-            # Start empty; no need to predefine columns, they’ll be added by set()
-            self.index = pd.DataFrame()
+        self.index = self._load_index_safely()
+
+    def _load_index_safely(self) -> pd.DataFrame:
+        # Read index.csv; if it's corrupt (e.g. interleaved writes from a prior
+        # parallel run produced inconsistent column counts), move it aside and
+        # start empty so the cache can be rebuilt by reindexing.
+        if not self.index_path.exists():
+            return pd.DataFrame()
+        try:
+            return pd.read_csv(self.index_path)
+        except pd.errors.ParserError as e:
+            from datetime import datetime
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup = self.index_path.with_suffix(f".csv.corrupt.{stamp}")
+            self.index_path.rename(backup)
+            print(f"[TrainingCache] index.csv was corrupt ({e}); backed up to {backup}. Starting empty.")
+            return pd.DataFrame()
+
+    @contextmanager
+    def _index_lock(self):
+        # Serialize index.csv read-modify-write across parallel processes
+        with open(self.lock_path, "w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def _key_id(self, keys: dict) -> str:
         """
@@ -65,16 +89,20 @@ class TrainingCache:
 
     def _check_index(self, row: pd.DataFrame) -> None:
 
-        # check if index exists
-        if self.index_path.exists():
-            self.index = pd.read_csv(self.index_path)
+        with self._index_lock():
+            # re-read inside the lock so we see other processes' writes
+            self.index = self._load_index_safely()
 
-        # overwrite existing entry in case of updating path
-        if not self.index.empty and "key_id" in self.index.columns:
-            self.index = self.index[self.index["key_id"] != row['key_id']]
+            # overwrite existing entry in case of updating path
+            if not self.index.empty and "key_id" in self.index.columns:
+                self.index = self.index[self.index["key_id"] != row['key_id']]
 
-        self.index = pd.concat([self.index, pd.DataFrame([row])], ignore_index=True)
-        self.index.to_csv(self.index_path, index=False)
+            self.index = pd.concat([self.index, pd.DataFrame([row])], ignore_index=True)
+
+            # atomic write: write to tmp then rename, so readers never see partial CSV
+            tmp_path = self.index_path.with_suffix(".csv.tmp")
+            self.index.to_csv(tmp_path, index=False)
+            tmp_path.replace(self.index_path)
 
 
     def get(self, keys: dict) -> pd.DataFrame | None:
@@ -262,29 +290,33 @@ def preprocess_dataset(dataset_fname, data_dir, stringency='singles'):
 
     return working_df_head, working_df_head_valid
 
-def select_feature(encoding, protein_name, batch_size=1000):
+def select_feature(encoding, protein_name, batch_size=1000, splitter=None, use_cache=True):
 
     # check if encoding_name is in the list of available encodings
-    if encoding not in ['esm2_15b', 'esm2_3b', 'onehot', 'georgiev', 'aaidx', 'onehot_and_esm2_15b', 'ankh_base', 'ankh_large', 'ProtT5_XL_U50_Embed']:
-        raise ValueError(f'Invalid encoding_name: {encoding}. Please choose from {["esm2_15b", "esm2_3b", "onehot", "georgiev", "aaidx", "ankh_base", "ankh_large", "ProtT5_XL_U50_Embed"]}.')
+    if encoding not in ['esm2_15b', 'esm2_3b', 'onehot', 'georgiev', 'aaidx', 'indicator', 'onehot_and_esm2_15b', 'ankh_base', 'ankh_large', 'ProtT5_XL_U50_Embed']:
+        raise ValueError(f'Invalid encoding_name: {encoding}. Please choose from {["esm2_15b", "esm2_3b", "onehot", "georgiev", "aaidx", "indicator", "ankh_base", "ankh_large", "ProtT5_XL_U50_Embed"]}.')
     
     # get feature
     if encoding == 'esm2_15b':
-        feature = ESM2_15b_EmbedFeaturizer(protein=protein_name, use_cache=True)
+        feature = ESM2_15b_EmbedFeaturizer(protein=protein_name, use_cache=use_cache)
     elif encoding == 'esm2_3b':
-        feature = ESM2EmbedFeaturizer(protein=protein_name, use_cache=True)
+        feature = ESM2EmbedFeaturizer(protein=protein_name, use_cache=use_cache)
     elif encoding == 'onehot':
-        feature = OneHotFeaturizer(protein=protein_name, use_cache=True)
+        feature = OneHotFeaturizer(protein=protein_name, use_cache=use_cache)
     elif encoding == 'georgiev':
-        feature = GeorgievFeaturizer(protein=protein_name, use_cache=True)
+        feature = GeorgievFeaturizer(protein=protein_name, use_cache=use_cache)
     elif encoding == 'aaidx':
-        feature = AAIdxFeaturizer(protein=protein_name, use_cache=True)
+        feature = AAIdxFeaturizer(protein=protein_name, use_cache=use_cache)
+    elif encoding == 'indicator':
+        if splitter is None:
+            raise ValueError("splitter must be provided when encoding='indicator'.")
+        feature = IndicatorFeaturizer(splitter=splitter, protein=protein_name, use_cache=use_cache)
     elif encoding == 'onehot_and_esm2_15b':
-        feature = OnehotAndESM2_15bEmbedFeaturizer(protein=protein_name, use_cache=True)
+        feature = OnehotAndESM2_15bEmbedFeaturizer(protein=protein_name, use_cache=use_cache)
     elif encoding == 'ankh_base':
-        feature = AnkhBaseFeaturizer(protein=protein_name, use_cache=True, batch_size=batch_size)
+        feature = AnkhBaseFeaturizer(protein=protein_name, use_cache=use_cache, batch_size=batch_size)
     elif encoding == 'ankh_large':
-        feature = AnkhLargeFeaturizer(protein=protein_name, use_cache=True, batch_size=batch_size)
+        feature = AnkhLargeFeaturizer(protein=protein_name, use_cache=use_cache, batch_size=batch_size)
     elif encoding == 'ProtT5_XL_U50_Embed':
-        feature = ProtT5_XL_U50_EmbedFeaturizer(protein=protein_name, use_cache=True, batch_size=batch_size)
+        feature = ProtT5_XL_U50_EmbedFeaturizer(protein=protein_name, use_cache=use_cache, batch_size=batch_size)
     return feature

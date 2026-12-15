@@ -11,6 +11,7 @@ FEATURIZE_CHOICES = [
     'onehot',
     'georgiev',
     'aa_idx',
+    'indicator',
 
     # MSA Featurizers
     'msa_embed',
@@ -41,6 +42,7 @@ FEATURE_MODELS = {
     'onehot': [ None ],
     'georgiev': [ None ],
     'aa_idx': [ None ],
+    'indicator': [ None ],
 
     # MSA Featurizers
     'msa_embed': msa_models,

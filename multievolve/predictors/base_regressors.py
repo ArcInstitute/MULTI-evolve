@@ -495,6 +495,124 @@ class RandomForestRegressor(BaseRegressor):
     def custom_predictor(self, X):
         return self.model.predict(X)
 
+class RidgeCVRegressor:
+    """
+    Ridge alpha selection using predefined fold splitters.
+
+    This helper evaluates each regularization coefficient using the exact
+    train/validation partitions already stored in splitter.folds.
+    """
+    def __init__(self, fold_splitters, featurizer, reg_coef_list=None, linear_model_cls=Ridge, fold_featurizers=None):
+        self.fold_splitters = list(fold_splitters)
+        self.featurizer = featurizer
+        self.reg_coef_list = reg_coef_list if reg_coef_list is not None else [0.1, 1.0, 10, 100]
+        self.linear_model_cls = linear_model_cls
+        self.best_reg_coef = None
+        self.alpha_scores = {}
+        self.fold_models_by_alpha = {}
+        self.best_fold_models = None
+        self._featurized_folds = None
+
+        if len(self.fold_splitters) == 0:
+            raise ValueError("RidgeCVRegressor requires at least one fold splitter.")
+
+        if fold_featurizers is None:
+            self.fold_featurizers = [self.featurizer] * len(self.fold_splitters)
+        else:
+            fold_featurizers = list(fold_featurizers)
+            if len(fold_featurizers) != len(self.fold_splitters):
+                raise ValueError(
+                    "fold_featurizers must have the same length as fold_splitters."
+                )
+            self.fold_featurizers = fold_featurizers
+
+    @staticmethod
+    def _spearman(y_pred, y_true):
+        y_pred = np.array(y_pred).reshape(-1)
+        y_true = np.array(y_true).reshape(-1)
+
+        if np.var(y_pred) < 1e-6 or np.var(y_true) < 1e-6:
+            return 0.0
+        return ss.spearmanr(y_pred, y_true).correlation
+
+    @staticmethod
+    def _featurize_with(featurizer, X):
+        X_featurized = featurizer.featurize(X)
+        return X_featurized.reshape(X_featurized.shape[0], -1)
+
+    def _featurize(self, X):
+        return self._featurize_with(self.featurizer, X)
+
+    def _prepare_folds(self):
+        if self._featurized_folds is not None:
+            return self._featurized_folds
+
+        featurized_folds = []
+        for fold, featurizer in zip(self.fold_splitters, self.fold_featurizers):
+            required = {'X_train', 'y_train', 'X_val', 'y_val'}
+            missing = required.difference(set(fold.splits.keys()))
+            if len(missing) != 0:
+                raise ValueError(
+                    "Each fold splitter must contain train/validation splits. "
+                    f"Missing keys: {sorted(list(missing))}"
+                )
+
+            X_train = self._featurize_with(featurizer, fold.splits['X_train'])
+            y_train = fold.splits['y_train']
+            X_val = self._featurize_with(featurizer, fold.splits['X_val'])
+            y_val = fold.splits['y_val']
+            featurized_folds.append((X_train, y_train, X_val, y_val))
+
+        self._featurized_folds = featurized_folds
+        return featurized_folds
+
+    def select_alpha(self):
+        featurized_folds = self._prepare_folds()
+
+        best_reg_coef, best_score = None, -np.inf
+        alpha_scores = {}
+        fold_models_by_alpha = {}
+
+        for sample_reg_coef in self.reg_coef_list:
+            fold_scores = []
+            fold_models = []
+            for X_train, y_train, X_val, y_val in featurized_folds:
+                model = self.linear_model_cls(alpha=sample_reg_coef)
+                model.fit(X_train, y_train)
+                y_pred = model.predict(X_val)
+                fold_scores.append(self._spearman(y_pred, y_val))
+                fold_models.append(model)
+
+            mean_score = float(np.mean(fold_scores))
+            alpha_scores[sample_reg_coef] = mean_score
+            fold_models_by_alpha[sample_reg_coef] = fold_models
+
+            if mean_score > best_score:
+                best_reg_coef = sample_reg_coef
+                best_score = mean_score
+
+        self.best_reg_coef = best_reg_coef
+        self.alpha_scores = alpha_scores
+        self.fold_models_by_alpha = fold_models_by_alpha
+        self.best_fold_models = fold_models_by_alpha[best_reg_coef]
+        return best_reg_coef, alpha_scores
+
+    def run_cv(self):
+        return self.select_alpha()
+
+    def get_best_fold_models(self):
+        if self.best_fold_models is None:
+            raise RuntimeError("Call select_alpha()/run_cv() before requesting fold models.")
+        return self.best_fold_models
+
+    def predict_with_fold_model(self, fold_idx, sequences):
+        if self.best_fold_models is None:
+            raise RuntimeError("Call select_alpha()/run_cv() before predicting.")
+        model = self.best_fold_models[fold_idx]
+        featurizer = self.fold_featurizers[fold_idx]
+        X = self._featurize_with(featurizer, sequences)
+        return model.predict(X)
+
 class RidgeRegressor(BaseRegressor):
     """
     Ridge regression model.
@@ -533,6 +651,7 @@ class RidgeRegressor(BaseRegressor):
             if np.var(y_pred) < 1e-6 or np.var(y_true) < 1e-6:
                 return 0.0
             return ss.spearmanr(y_pred, y_true).correlation
+
         if self.reg_coef is None or self.reg_coef == 'CV':
             best_reg_coef, best_score = None, -np.inf
             for sample_reg_coef in self.reg_coef_list:
@@ -543,8 +662,18 @@ class RidgeRegressor(BaseRegressor):
                 if score > best_score:
                     best_reg_coef = sample_reg_coef
                     best_score = score
-            self.model = self.linear_model_cls(alpha=best_reg_coef)
-            self.model.fit(X, y)
+        else:
+            try:
+                best_reg_coef = float(self.reg_coef)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid reg_coef={self.reg_coef}. Provide a float or use None/'CV'."
+                ) from exc
+
+        self.selected_reg_coef = best_reg_coef
+        print(f"Selected regularization coefficient: {best_reg_coef}")
+        self.model = self.linear_model_cls(alpha=best_reg_coef)
+        self.model.fit(X, y)
 
     def custom_predictor(self, X):
         return self.model.predict(X)

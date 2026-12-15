@@ -21,20 +21,24 @@ def run_nn_model_experiments(splits,
                              sweep_depth="standard",  # standard, custom, test
                              search_method="grid",  # grid, bayes, test
                              count=10,
-                             show_plots=True
+                             show_plots=True,
+                             run_eval=True,
                              ):
     """Run neural network model experiments with hyperparameter sweeps.
 
     Args:
         splits (list): List of DataSplitter objects containing train/val/test splits
         features (list): List of feature types to use (e.g. ['onehot', 'esm'])
-        models (list): List of model classes to run (e.g. [Fcn, Cnn]) 
+        models (list): List of model classes to run (e.g. [Fcn, Cnn])
         experiment_name (str): Name for the W&B experiment
         use_cache (bool, optional): Whether to cache results. Defaults to False.
         sweep_depth (str, optional): Sweep type - 'standard', 'custom', 'test'. Defaults to 'standard'.
         search_method (str, optional): Search method - 'grid', 'bayes', 'test'. Defaults to 'grid'.
         count (int, optional): Number of runs per sweep. Defaults to 10.
         show_plots (bool, optional): Whether to show matplotlib plots. Defaults to True.
+        run_eval (bool, optional): Whether each sweep run evaluates on val/test sets via
+            ``model.run_model(eval=True)``. Set to False to only train and log per-epoch
+            train/val loss without computing the post-training evaluation metrics. Defaults to True.
 
     Returns:
         None: Results are logged to W&B
@@ -98,11 +102,28 @@ def run_nn_model_experiments(splits,
                         # Specify model
                         instance = model(split, feature, use_cache=use_cache, config=config, show_plots=show_plots)
 
-                        # Train and evaluate model
-                        stat = instance.run_model()
+                        # Always record the run identity so extract scripts can group runs
+                        # by encoding/fold even when eval-time metrics aren't logged.
+                        wandb.log(
+                            {
+                                "Model": instance.model_name,
+                                "Feature": instance.featurizer.name,
+                                "Split Method": instance.split_method,
+                            },
+                            commit=False,
+                        )
+
+                        # Train and (optionally) evaluate model
+                        stat = instance.run_model(eval=run_eval)
 
                 if search_method == "grid" or search_method == "test":
-                    wandb.agent(sweep_id, train_function)
+                    # Compute grid size so the agent exits after the grid is exhausted
+                    # instead of hanging on "Waiting for job" (which blocks subsequent folds).
+                    grid_count = 1
+                    for p in sweep_config["parameters"].values():
+                        if "values" in p:
+                            grid_count *= len(p["values"])
+                    wandb.agent(sweep_id, train_function, count=grid_count)
                 elif search_method == "bayes":
                     wandb.agent(sweep_id, train_function, count=count)
 
@@ -240,6 +261,9 @@ class BaseNN(nn.Module):
         if eval == True:
             return self.evaluate(model)
         else:
+            # Even when skipping full test evaluation (e.g. during HP tuning),
+            # log val-set Spearman/Pearson/etc. so sweep runs are rankable.
+            self.log_val_metrics(model)
             return None
     
     def load_model(self, model_path=None):
@@ -377,6 +401,46 @@ class BaseNN(nn.Module):
             val_loss = total_val_loss / total_samples
 
         return val_loss
+
+    def log_val_metrics(self, model):
+        """Compute and log val-set ranking metrics without touching the test set.
+
+        Used when `run_eval=False` (e.g. HP tuning) so W&B sweep runs still have
+        a Val Spearman to rank by, while keeping the test split held out.
+        """
+        model.eval()
+        with torch.no_grad():
+            if not hasattr(self, 'val_loader'):
+                self.val_loader = self.nn_data_processor.setup_val_loader()
+
+            y, y_pred = [], []
+            for batch in self.val_loader:
+                inputs, targets, _ = batch
+                inputs, targets = inputs.to(self.device), targets.to(self.device)
+                targets = targets.unsqueeze(1)
+                outputs = model(inputs)
+                y.extend(targets.cpu().detach().numpy())
+                y_pred.extend(outputs.cpu().detach().numpy())
+
+            y = np.concatenate(y).ravel()
+            y_pred = np.concatenate(y_pred).ravel()
+
+        val_stats = performance_report(y, y_pred)
+
+        if wandb.run is not None:
+            wandb.log({
+                "Val Loss": val_stats['MSE'],
+                "Spearman - Val": val_stats['Spearman r'],
+                "Spearman p-value - Val": val_stats['Spearman p'],
+                "Pearson - Val": val_stats['Pearson r'],
+                "Pearson p-value - Val": val_stats['Pearson p'],
+                "NDCG - Val": val_stats['NDCG'],
+                "Top 10 Min - Val": val_stats['Top 10 Min'],
+                "Top 10 Mean - Val": val_stats['Top 10 Mean'],
+                "Top 10 Max - Val": val_stats['Top 10 Max'],
+            })
+
+        return val_stats
 
     def evaluate(self, model):
         """Evaluate model on test set.
@@ -606,18 +670,21 @@ class Fcn(BaseNN):
         self.flatten = nn.Flatten()
         self.layers = nn.ModuleList()
 
-        # First layer
-        self.layers.append(nn.Linear(input_features, nn_arch[0]))
-        self.layers.append(nn.LeakyReLU(negative_slope=0.2))
-        self.layers.append(nn.Dropout(p=0.2))
+        if len(nn_arch) == 0:
+            self.layers.append(nn.Linear(input_features, 1))
+        else:
+            # First hidden layer
+            self.layers.append(nn.Linear(input_features, nn_arch[0]))
+            self.layers.append(nn.LeakyReLU(negative_slope=0.2))
+            self.layers.append(nn.Dropout(p=0.2))
 
-        for i in range(0, len(nn_arch)):
-            if i < len(nn_arch) - 1:
-                self.layers.append(nn.Linear(nn_arch[i], nn_arch[i + 1]))
-                self.layers.append(nn.LeakyReLU(negative_slope=0.2))
-                self.layers.append(nn.Dropout(p=0.2))
-            if i == len(nn_arch) - 1:
-                self.layers.append(nn.Linear(nn_arch[i], 1))
+            for i in range(0, len(nn_arch)):
+                if i < len(nn_arch) - 1:
+                    self.layers.append(nn.Linear(nn_arch[i], nn_arch[i + 1]))
+                    self.layers.append(nn.LeakyReLU(negative_slope=0.2))
+                    self.layers.append(nn.Dropout(p=0.2))
+                if i == len(nn_arch) - 1:
+                    self.layers.append(nn.Linear(nn_arch[i], 1))
 
         # set model hyperparameters
         self.setup_model()
